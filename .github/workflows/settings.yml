@@ -1,33 +1,29 @@
-name: Settings.apk patch and inspect
+name: Settings fixed card (name + logo)
+
+# Takes Settings.apk from a release of this repo, shows a FIXED title/text/logo on the top account card
+# (patch_card_fixed.py), adds assets/janib_logo.png, replaces only the dex files + that one asset.
+# Repo root needs: card.txt (line 1 = title, line 2 = text), janib_logo.png, patch_card_fixed.py, make_avatar.py,
+# patch_india.py (India card path, as in your ROM script) and fix_google_tile.py (Google tile card layout).
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (empty = latest release)"
+        description: "Release tag that holds Settings.apk (empty = latest release)"
         required: false
         default: ""
       asset:
-        description: "APK name in the release assets"
+        description: "APK file name inside the release"
         required: true
         default: "Settings.apk"
-      run_inspect:
-        description: "Also run the inspect job (decode resources, make inspect.zip)"
-        type: boolean
-        default: false
-
-permissions:
-  contents: read
-
-env:
-  APKTOOL_VERSION: "2.9.3"
-  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  ASSET: ${{ inputs.asset }}
-  TAG: ${{ inputs.tag }}
+      patch:
+        description: "Patch scripts, in order, space separated"
+        required: true
+        default: "patch_india.py patch_card_fixed.py fix_google_tile.py"
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -36,232 +32,59 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Download APK from this repo's release
+      - name: Tools (zipalign, zip, apktool, Pillow)
         run: |
-          mkdir -p work
-          if [ -n "$TAG" ]; then
-            gh release download "$TAG" -R "${{ github.repository }}" -p "$ASSET" -D work --clobber
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zipalign zip unzip binutils python3-pil
+          curl -fsSL -o apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
+
+      - name: Download Settings.apk from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            gh release download "${{ inputs.tag }}" -p "${{ inputs.asset }}" -O original.apk
           else
-            gh release download -R "${{ github.repository }}" -p "$ASSET" -D work --clobber
+            gh release download -p "${{ inputs.asset }}" -O original.apk
           fi
-          ls -lh work
+          ls -l original.apk
+          unzip -l original.apk | grep -E "classes[0-9]*\.dex|assets/janib" || true
 
-      - name: Install apktool
+      - name: Round logo
         run: |
-          curl -fL -o apktool.jar \
-            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
-          printf '#!/bin/sh\nexec java -Xmx3g -jar "%s/apktool.jar" "$@"\n' "$PWD" | sudo tee /usr/local/bin/apktool >/dev/null
-          sudo chmod +x /usr/local/bin/apktool
-          apktool --version
+          test -f janib_logo.png || { echo "janib_logo.png missing in repo root"; exit 1; }
+          mkdir -p stage/assets
+          python3 make_avatar.py janib_logo.png stage/assets/janib_logo.png
 
-      - name: Install zipalign
+      - name: Decode (smali only, resources untouched)
+        run: java -jar apktool.jar d -r -f -o dec original.apk
+
+      - name: Apply patches
         run: |
-          if ! command -v zipalign >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y zipalign
-          fi
-          command -v zipalign
+          for p in ${{ inputs.patch }}; do
+            echo "== applying $p"
+            python3 -I "$p" dec
+          done
 
-      # ---------- PATCH BUILD (code only, resources are left untouched) ----------
-
-      - name: Decompile code only (no resources)
+      - name: Rebuild, swap dex + add the logo asset in the ORIGINAL apk
         run: |
-          cd work
-          apktool d -r -f "$ASSET" -o src_nores
-          ls src_nores
+          java -jar apktool.jar b -f -o rebuilt.apk dec
+          mkdir x && cd x && unzip -q ../rebuilt.apk "classes*.dex" && cd ..
+          cp original.apk patched.apk
+          for d in $(unzip -Z1 original.apk | grep -E '^classes[0-9]*\.dex$'); do
+            test -f "x/$d" || { echo "rebuilt apk has no $d"; exit 1; }
+          done
+          (cd x && zip -0 -q ../patched.apk classes*.dex)
+          (cd stage && zip -0 -q ../patched.apk assets/janib_logo.png)
+          zipalign -p -f 4 patched.apk Settings-patched.apk
+          unzip -l Settings-patched.apk | grep -E "assets/janib_logo.png"
+          for d in $(unzip -Z1 Settings-patched.apk | grep -E '^classes[0-9]*\.dex$'); do
+            printf "%s: " "$d"; unzip -p Settings-patched.apk "$d" | strings | grep -c "janib_logo.png" || true
+          done
+          ls -l original.apk Settings-patched.apk
 
-      - name: Patch Google tile layout
-        run: |
-          F=work/src_nores/smali/com/android/settings/dashboard/DashboardFragment.smali
-          if [ ! -f "$F" ]; then
-            echo "DashboardFragment.smali not found, searching..."
-            F=$(find work/src_nores -name DashboardFragment.smali | head -1)
-          fi
-          echo "Patching: $F"
-          python3 fix_google_tile.py "$F"
-          grep -n "top_level_google\|cond_gms_card" "$F"
-          # which dex file holds this class? smali/ = classes.dex, smali_classesN/ = classesN.dex
-          DEX=classes.dex
-          case "$F" in
-            */smali_classes*/*)
-              N=$(echo "$F" | sed -E 's|.*/smali_classes([0-9]+)/.*|\1|')
-              DEX="classes${N}.dex"
-              ;;
-          esac
-          echo "Patched class lives in: $DEX"
-          echo "PATCHED_DEX=$DEX" >> "$GITHUB_ENV"
-
-      - name: Rebuild patched APK (original APK + replaced dex only)
-        run: |
-          cd work
-          # 1. build with apktool only to get a freshly compiled dex
-          apktool b src_nores -o patched.apk
-          mkdir -p dexout
-          unzip -o -q patched.apk "$PATCHED_DEX" -d dexout
-          ls -l dexout
-
-          # 2. put that single dex into a copy of the ORIGINAL apk
-          #    (everything else stays byte-for-byte: META-INF, resources.arsc, manifest, other dex)
-          cp "$ASSET" base.apk
-          (cd dexout && zip -0 ../base.apk "$PATCHED_DEX")
-
-          # 3. align
-          mkdir -p out
-          zipalign -p -f 4 base.apk out/Settings.apk
-          unzip -tq out/Settings.apk
-
-          echo "---- original vs patched ----"
-          unzip -v "$ASSET" | grep -E "classes[0-9]*\.dex|resources\.arsc|AndroidManifest\.xml|CERT\.(RSA|SF)|MANIFEST\.MF"
-          echo "-----"
-          unzip -v out/Settings.apk | grep -E "classes[0-9]*\.dex|resources\.arsc|AndroidManifest\.xml|CERT\.(RSA|SF)|MANIFEST\.MF"
-
-          cd out
-          zip -9 ../../Settings-patched.zip Settings.apk
-          cd ../..
-          ls -lh Settings-patched.zip
-
-      - name: Upload patched artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: Settings-patched
-          path: Settings-patched.zip
-          if-no-files-found: error
-
-      # ---------- OPTIONAL INSPECT (decodes resources, only if run_inspect is on) ----------
-
-      - name: Install ROM framework APKs (optional)
-        if: ${{ inputs.run_inspect }}
-        run: |
-          # Optional: put framework-res.apk and oplus/oneplus framework APKs in frameworks/
-          if ls frameworks/*.apk >/dev/null 2>&1; then
-            for f in frameworks/*.apk; do apktool if "$f"; done
-          fi
-
-      - name: Decompile with resources (inspect only)
-        if: ${{ inputs.run_inspect }}
-        run: |
-          cd work
-          apktool d "$ASSET" -o src -f
-
-      - name: Analyse
-        if: ${{ inputs.run_inspect }}
-        run: |
-          mkdir -p inspect/smali
-          python3 - <<'PY' > inspect/report.txt
-          import re, glob, os, shutil
-
-          SRC = 'work/src'
-          OUT_SMALI = 'inspect/smali'
-          layouts = sorted(glob.glob(f'{SRC}/res/layout*/*.xml'))
-
-          # public.xml: layout name -> hex id
-          pub = open(f'{SRC}/res/values/public.xml', errors='ignore').read()
-          layout_ids = dict(re.findall(r'<public type="layout" name="([^"]+)" id="(0x[0-9a-fA-F]+)"', pub))
-
-          def copy_smali(path):
-              rel = os.path.relpath(path, SRC)
-              dst = os.path.join(OUT_SMALI, rel)
-              os.makedirs(os.path.dirname(dst), exist_ok=True)
-              shutil.copy(path, dst)
-
-          print("=== 1. Layouts with an element id/icon_frame (tag shown) ===")
-          cands = []
-          for f in layouts:
-              s = open(f, errors='ignore').read()
-              m = re.search(r'<([\w.]+)((?:(?!<)[\s\S])*?)@(?:\+)?id/icon_frame', s)
-              if m:
-                  root = re.search(r'<([\w.]+)', s).group(1)
-                  print(f"{f.replace(SRC+'/','')}  icon_frame=<{m.group(1)}>  root=<{root}>")
-                  cands.append((f, m.group(1)))
-          print()
-
-          print("=== 2. Same, only where icon_frame is a LinearLayout (suspects) ===")
-          suspects = [f for f, t in cands if t.endswith('LinearLayout')]
-          for f in suspects:
-              print(f.replace(SRC+'/', ''))
-          print()
-
-          print("=== 3. Full text of suspect layouts (max 15) ===")
-          for f in suspects[:15]:
-              print(f"----- {f.replace(SRC+'/','')} -----")
-              print(open(f, errors='ignore').read())
-          print()
-
-          print("=== 4. Smali that references suspect layouts by id ===")
-          for f in suspects:
-              name = os.path.basename(f)[:-4]
-              hid = layout_ids.get(name)
-              if not hid:
-                  continue
-              hits = os.popen(f"grep -rln '{hid}' {SRC}/smali* 2>/dev/null | head -10").read().strip()
-              print(f"{name} ({hid}):\n{hits or '  (no direct smali reference)'}")
-          print()
-
-          print("=== 5. Lines mentioning google in res/xml ===")
-          for f in sorted(glob.glob(f'{SRC}/res/xml*/*.xml')):
-              for line in open(f, errors='ignore'):
-                  if re.search(r'google', line, re.I):
-                      print(f"{f.replace(SRC+'/','')}: {line.strip()[:200]}")
-          print()
-
-          print("=== 6. setLayoutResource in dashboard/tile/homepage smali ===")
-          print(os.popen(f"grep -rn 'setLayoutResource' {SRC}/smali* 2>/dev/null | grep -i 'tile\\|dashboard\\|homepage\\|google' | head -60").read())
-
-          print("=== 7. Smali files using the card layouts and op_preference_material (R classes excluded) ===")
-          targets = [
-              'op_home_preference_card_top',
-              'op_home_preference_card_middle',
-              'op_home_preference_card_bottom',
-              'op_preference_material',
-          ]
-          copied = set()
-          for name in targets:
-              hid = layout_ids.get(name)
-              print(f"--- {name} ({hid}) ---")
-              if not hid:
-                  print("  (id not found in public.xml)")
-                  continue
-              out = os.popen(f"grep -rn -i '{hid}' {SRC}/smali* 2>/dev/null | grep -v '/R\\$' | head -40").read()
-              print(out or "  (no references)")
-              for line in out.splitlines():
-                  path = line.split(':', 1)[0]
-                  if os.path.isfile(path):
-                      copied.add(path)
-          print()
-
-          # Always include the homepage code and DashboardFragment
-          for d in glob.glob(f'{SRC}/smali*/com/android/settings/homepage'):
-              for root, _, files in os.walk(d):
-                  for fn in files:
-                      copied.add(os.path.join(root, fn))
-          for p in glob.glob(f'{SRC}/smali*/com/android/settings/dashboard/DashboardFragment*.smali'):
-              copied.add(p)
-
-          for p in sorted(copied):
-              copy_smali(p)
-          print(f"Copied {len(copied)} smali files to inspect/smali")
-          PY
-          wc -l inspect/report.txt
-          head -150 inspect/report.txt
-          echo "---- smali files collected ----"
-          find inspect/smali -type f | head -100
-
-      - name: Collect resources
-        if: ${{ inputs.run_inspect }}
-        run: |
-          cd work/src
-          cp AndroidManifest.xml ../../inspect/ || true
-          for d in res/layout* res/xml* res/values* res/drawable*; do
-            [ -d "$d" ] && cp -r --parents "$d" ../../inspect/ || true
-          done
-          cd ../..
-          zip -qr inspect.zip inspect
-          ls -lh inspect.zip
-
-      - name: Upload report
-        if: ${{ inputs.run_inspect }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: inspect
-          path: inspect.zip
-          if-no-files-found: error
+          path: Settings-patched.apk
