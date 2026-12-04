@@ -1,9 +1,6 @@
 name: Settings fixed card (name + logo)
 
-# Takes Settings.apk from a release of this repo, shows a FIXED title/text/logo on the top account card
-# (patch_card_fixed.py), adds assets/janib_logo.png, replaces only the dex files + that one asset.
-# Repo root needs: card.txt (line 1 = title, line 2 = text), janib_logo.png, patch_card_fixed.py, make_avatar.py,
-# patch_india.py (India card path, as in your ROM script) and fix_google_tile.py (Google tile card layout).
+
 
 on:
   workflow_dispatch:
