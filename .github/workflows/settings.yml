@@ -1,9 +1,9 @@
-name: Settings member debug patch
+name: Settings GitHub card test patch
 
-# Takes Settings.apk from a release of this repo, patches OPMemberController
-# (logs the server reply of the member request) and uploads the result.
-# Only classes2.dex is replaced; everything else (resources, META-INF) stays
-# exactly as in your original APK.
+# Test build: takes Settings.apk from a release of this repo, patches the top account card so it is filled from
+# your GitHub Pages card.json (patch_card_site.py) and uploads the result.
+# Only classes2.dex is replaced; everything else (resources, META-INF) stays exactly as in your original APK.
+# Needs patch_india.py and patch_card_site.py in the repo root.
 
 on:
   workflow_dispatch:
@@ -17,9 +17,9 @@ on:
         required: true
         default: "Settings.apk"
       patch:
-        description: "Patch scripts to apply, in order, space separated (files in the repo root: patch_india.py patch_debug.py patch_member.py)"
+        description: "Patch scripts to apply, in order, space separated (files in the repo root)"
         required: true
-        default: "patch_india.py patch_debug.py"
+        default: "patch_india.py patch_card_site.py"
 
 jobs:
   build:
@@ -71,7 +71,7 @@ jobs:
           # store (no compression) like the original dex entries
           (cd x && zip -0 -q ../patched.apk classes2.dex)
           zipalign -p -f 4 patched.apk Settings-patched.apk
-          unzip -p Settings-patched.apk classes2.dex | strings | grep -c -E "req deviceId=|applyLocalFallback|india-patched|const/4" || true
+          printf "getDataAsyn in classes2.dex: "; unzip -p Settings-patched.apk classes2.dex | strings | grep -c "getDataAsyn" || true
           ls -l original.apk Settings-patched.apk
 
       - uses: actions/upload-artifact@v4
